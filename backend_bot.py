@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import html
 import json
 import os
 import re
@@ -285,6 +286,104 @@ def _yt_dlp_extract(url: str) -> Dict[str, Any]:
 
     return result
 
+
+
+IG_CODE_RE = re.compile(r"instagram\.com/(?:reel|reels|p)/([A-Za-z0-9_-]+)", re.IGNORECASE)
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,uk;q=0.8,ru;q=0.7",
+}
+
+
+def _extract_meta_tag(page_html: str, prop: str) -> str:
+    patterns = [
+        rf'<meta[^>]+(?:property|name)=["\']{re.escape(prop)}["\'][^>]+content=["\']([^"\']+)["\']',
+        rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']{re.escape(prop)}["\']',
+    ]
+    for pat in patterns:
+        m = re.search(pat, page_html, re.IGNORECASE)
+        if m:
+            return html.unescape(m.group(1)).strip()
+    return ""
+
+
+async def _fallback_extract_preview(client: httpx.AsyncClient, url: str) -> Dict[str, Any]:
+    """Резервный сбор обложки и подписи (Instagram embed/captioned + OpenGraph для остальных ссылок)."""
+    out: Dict[str, Any] = {"title": "", "description": "", "thumbnail_url": ""}
+    candidate_urls: List[str] = []
+
+    ig_match = IG_CODE_RE.search(url)
+    if ig_match:
+        code = ig_match.group(1)
+        candidate_urls.append(f"https://www.instagram.com/reel/{code}/embed/captioned/")
+        candidate_urls.append(f"https://www.instagram.com/p/{code}/embed/captioned/")
+    candidate_urls.append(url)
+
+    for target_url in candidate_urls:
+        try:
+            resp = await client.get(
+                target_url,
+                headers=BROWSER_HEADERS,
+                follow_redirects=True,
+                timeout=15.0,
+            )
+            if resp.status_code != 200 or not resp.text:
+                continue
+            page = resp.text
+
+            # 1) OpenGraph метатеги
+            og_img = _extract_meta_tag(page, "og:image")
+            og_title = _extract_meta_tag(page, "og:title")
+            og_desc = _extract_meta_tag(page, "og:description")
+
+            if og_img and not out["thumbnail_url"]:
+                out["thumbnail_url"] = og_img
+            if og_title and not out["title"]:
+                out["title"] = og_title[:300]
+            if og_desc and not out["description"]:
+                out["description"] = og_desc[:700]
+
+            # 2) Instagram embed/captioned разметка
+            if "embed/captioned" in target_url:
+                if not out["thumbnail_url"]:
+                    img_m = re.search(
+                        r'class="EmbeddedMediaImage"[^>]+src="([^"]+)"',
+                        page,
+                        re.IGNORECASE,
+                    )
+                    if not img_m:
+                        img_m = re.search(
+                            r'<img[^>]+src="(https://[^"]*(?:cdninstagram|fbcdn)[^"]+)"',
+                            page,
+                            re.IGNORECASE,
+                        )
+                    if img_m:
+                        out["thumbnail_url"] = html.unescape(img_m.group(1)).strip()
+
+                if not out["description"]:
+                    cap_m = re.search(
+                        r'class="Caption"[^>]*>(.*?)</div>',
+                        page,
+                        re.IGNORECASE | re.DOTALL,
+                    )
+                    if cap_m:
+                        cap_text = re.sub(r"<[^>]+>", " ", cap_m.group(1))
+                        cap_text = html.unescape(re.sub(r"\s+", " ", cap_text)).strip()
+                        if cap_text:
+                            out["description"] = cap_text[:700]
+
+            if out["thumbnail_url"] or out["description"]:
+                break
+        except Exception as exc:
+            print(f"[FALLBACK PREVIEW ERROR] {target_url}: {exc}")
+            continue
+
+    return out
 
 # --- Распознавание фильма через Gemini Vision + обогащение через TMDB ---
 def _parse_json_from_text(raw: str) -> Dict[str, Any]:
@@ -859,6 +958,11 @@ async def handle_telegram_message(client: httpx.AsyncClient, message: dict) -> N
         video_url = url_match.group(1)
         await tg_send_message(client, chat_id, "🎬 Загружаю кадры и описание ролика...")
         meta = await asyncio.to_thread(_yt_dlp_extract, video_url)
+        if not (meta.get("frames") or meta.get("thumbnail_url") or meta.get("description")):
+            fb = await _fallback_extract_preview(client, video_url)
+            for k in ("title", "description", "thumbnail_url"):
+                if not meta.get(k) and fb.get(k):
+                    meta[k] = fb[k]
 
         images: List[Tuple[bytes, str]] = list(meta.get("frames") or [])
         thumb_url = meta.get("thumbnail_url") or ""
@@ -1099,6 +1203,11 @@ async def identify_url_endpoint(payload: IdentifyUrlRequest):
     async with httpx.AsyncClient() as client:
         if url:
             meta = await asyncio.to_thread(_yt_dlp_extract, url)
+            if not (meta.get("frames") or meta.get("thumbnail_url") or meta.get("description")):
+                fb = await _fallback_extract_preview(client, url)
+                for k in ("title", "description", "thumbnail_url"):
+                    if not meta.get(k) and fb.get(k):
+                        meta[k] = fb[k]
             images.extend(meta.get("frames") or [])
             thumb_url = meta.get("thumbnail_url") or ""
             if thumb_url and len(images) < 4:
