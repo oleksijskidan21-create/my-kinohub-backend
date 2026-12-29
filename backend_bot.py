@@ -1,23 +1,39 @@
 import asyncio
+import base64
+import json
 import os
+import re
 import secrets
+import shutil
 import sqlite3
+import subprocess
+import tempfile
 import time
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-# --- Налаштування з env (Render / Railway / локально) ---
+# --- Настройки из переменных окружения (Railway / локально) ---
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
+TMDB_LANG = os.getenv("TMDB_LANG", "ru-RU").strip()
 DB_PATH = os.getenv("DB_PATH", "kinohub.db")
-PAIR_TTL_SECONDS = 600  # 10 хвилин на сканування QR-коду
+PAIR_TTL_SECONDS = 600  # 10 минут на сканирование QR-кода
+
+APP_BRAND = "КіноБатя"
+VIDEO_URL_RE = re.compile(
+    r"(https?://(?:www\.|m\.|vm\.|vt\.)?(?:tiktok\.com|instagram\.com|youtube\.com|youtu\.be)/[^\s]+)",
+    re.IGNORECASE,
+)
 
 
-# --- База даних SQLite ---
+# --- База данных SQLite ---
 def get_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -58,6 +74,17 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_saves (
+                save_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                media_type TEXT DEFAULT 'movie',
+                tmdb_id TEXT DEFAULT '',
+                created_at INTEGER NOT NULL
+            )
+            """
+        )
         conn.commit()
 
 
@@ -90,15 +117,573 @@ def get_user_by_token(token: str) -> Optional[sqlite3.Row]:
         return conn.execute("SELECT * FROM users WHERE token = ?", (token,)).fetchone()
 
 
-# --- Telegram Bot (long-polling, не потребує webhook) ---
-async def tg_send_message(client: httpx.AsyncClient, chat_id: int, text: str) -> None:
+def save_pending_item(title: str, media_type: str = "movie", tmdb_id: str = "") -> str:
+    now = int(time.time())
+    save_id = secrets.token_hex(6)
+    with get_db() as conn:
+        # Очищаем старые записи старше 2 дней
+        conn.execute("DELETE FROM pending_saves WHERE created_at < ?", (now - 172800,))
+        conn.execute(
+            "INSERT INTO pending_saves (save_id, title, media_type, tmdb_id, created_at) VALUES (?, ?, ?, ?, ?)",
+            (save_id, title[:200], media_type, str(tmdb_id), now),
+        )
+        conn.commit()
+    return save_id
+
+
+def add_watchlist_item(
+    telegram_id: int, title: str, media_type: str = "movie", tmdb_id: str = ""
+) -> bool:
+    """Возвращает True, если добавлено; False, если уже есть в списке."""
+    clean_title = title.strip()
+    if not clean_title:
+        return False
+    with get_db() as conn:
+        existing = conn.execute(
+            """
+            SELECT id FROM watchlist
+            WHERE telegram_id = ? AND (
+                (? != '' AND tmdb_id = ?) OR lower(title) = lower(?)
+            )
+            LIMIT 1
+            """,
+            (telegram_id, str(tmdb_id), str(tmdb_id), clean_title),
+        ).fetchone()
+        if existing:
+            return False
+        conn.execute(
+            "INSERT INTO watchlist (telegram_id, title, media_type, tmdb_id, created_at) VALUES (?, ?, ?, ?, ?)",
+            (telegram_id, clean_title, media_type, str(tmdb_id), int(time.time())),
+        )
+        conn.commit()
+    return True
+
+
+# --- Утилиты извлечения кадров (TikTok / Instagram / YouTube / видео) ---
+def _extract_frames_with_ffmpeg(video_path: str, out_dir: str, max_frames: int = 3) -> List[Tuple[bytes, str]]:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return []
+
+    ffprobe_bin = shutil.which("ffprobe")
+    duration = 0.0
+    if ffprobe_bin:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    video_path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                duration = max(0.0, float(proc.stdout.strip()))
+        except Exception:
+            duration = 0.0
+
+    if duration > 3.0:
+        timestamps = [
+            round(duration * frac, 2)
+            for frac in ([0.2, 0.5, 0.8] if max_frames >= 3 else [0.5])
+        ]
+    else:
+        timestamps = [0.5]
+
+    frames: List[Tuple[bytes, str]] = []
+    for idx, ts in enumerate(timestamps[:max_frames]):
+        out_path = os.path.join(out_dir, f"frame_{idx}.jpg")
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-ss",
+                    str(ts),
+                    "-i",
+                    video_path,
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale='min(1024,iw)':-2",
+                    "-q:v",
+                    "4",
+                    out_path,
+                ],
+                capture_output=True,
+                timeout=15,
+            )
+            if proc.returncode == 0 and os.path.exists(out_path):
+                with open(out_path, "rb") as f:
+                    data = f.read()
+                if data:
+                    frames.append((data, "image/jpeg"))
+        except Exception:
+            continue
+    return frames
+
+
+def _yt_dlp_extract(url: str) -> Dict[str, Any]:
+    """Синхронная обёртка для yt-dlp (запускается через asyncio.to_thread)."""
+    import yt_dlp
+
+    result: Dict[str, Any] = {
+        "title": "",
+        "description": "",
+        "thumbnail_url": "",
+        "frames": [],
+    }
+    has_ffmpeg = bool(shutil.which("ffmpeg"))
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_tmpl = os.path.join(tmpdir, "clip.%(ext)s")
+        ydl_opts: Dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "skip_download": not has_ffmpeg,
+            "format": "worst[ext=mp4]/worst/best[filesize<15M]",
+            "outtmpl": out_tmpl,
+            "socket_timeout": 15,
+            "max_filesize": 18 * 1024 * 1024,
+        }
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=has_ffmpeg)
+                if not info:
+                    return result
+                result["title"] = (info.get("title") or "")[:300]
+                result["description"] = (info.get("description") or "")[:700]
+                result["thumbnail_url"] = info.get("thumbnail") or ""
+
+                if has_ffmpeg:
+                    video_path = ydl.prepare_filename(info)
+                    if os.path.exists(video_path):
+                        result["frames"] = _extract_frames_with_ffmpeg(video_path, tmpdir, max_frames=3)
+        except Exception as exc:
+            # Если скачивание видео не удалось, пробуем хотя бы метаданные/обложку
+            if has_ffmpeg:
+                try:
+                    ydl_opts["skip_download"] = True
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(url, download=False)
+                        if info:
+                            result["title"] = (info.get("title") or "")[:300]
+                            result["description"] = (info.get("description") or "")[:700]
+                            result["thumbnail_url"] = info.get("thumbnail") or ""
+                except Exception as inner_exc:
+                    print(f"[YTDLP FALLBACK ERROR] {inner_exc}")
+            else:
+                print(f"[YTDLP ERROR] {exc}")
+
+    return result
+
+
+# --- Распознавание фильма через Gemini Vision + обогащение через TMDB ---
+def _parse_json_from_text(raw: str) -> Dict[str, Any]:
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        if match:
+            return json.loads(match.group(0))
+        raise
+
+
+async def identify_with_gemini(
+    client: httpx.AsyncClient,
+    images: List[Tuple[bytes, str]],
+    hint_text: str = "",
+) -> Dict[str, Any]:
+    if not GEMINI_API_KEY:
+        return {"error": "missing_gemini_key", "candidates": []}
+
+    prompt = (
+        "Ты эксперт по кино и сериалам. Определи фильм, сериал или мультфильм по "
+        "прикреплённым кадрам/скриншотам и/или текстовой подсказке.\n"
+        "Обрати внимание на лица актёров, сцены, костюмы, локации, субтитры, "
+        "текст поверх видео (часто в TikTok/Reels/Shorts пишут название или цитату) и описание ролика.\n"
+        "Верни СТРОГО валидный JSON без лишнего текста в формате:\n"
+        "{\n"
+        '  "candidates": [\n'
+        "    {\n"
+        '      "title": "Русское или украинское название",\n'
+        '      "original_title": "Оригинальное название (если известно)",\n'
+        '      "year": "YYYY или пустая строка",\n'
+        '      "media_type": "movie" | "tv",\n'
+        '      "confidence": "high" | "medium" | "low",\n'
+        '      "reason": "Коротко (1 предложение): по каким признакам узнал (актёр, сцена, текст на кадре)"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n"
+        "Дай от 1 до 3 самых вероятных вариантов (от самого точного к запасному). "
+        "Если определить невозможно, верни {\"candidates\": []}."
+    )
+    if hint_text.strip():
+        prompt += f"\n\nТекстовая подсказка / описание / цитата:\n{hint_text.strip()[:1200]}"
+
+    parts: List[Dict[str, Any]] = [{"text": prompt}]
+    for img_bytes, mime_type in images[:4]:
+        parts.append(
+            {
+                "inline_data": {
+                    "mime_type": mime_type or "image/jpeg",
+                    "data": base64.b64encode(img_bytes).decode("ascii"),
+                }
+            }
+        )
+
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+    )
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "responseMimeType": "application/json",
+        },
+    }
+
+    resp = await client.post(url, json=payload, timeout=45.0)
+    if resp.status_code != 200:
+        print(f"[GEMINI ERROR] {resp.status_code}: {resp.text[:300]}")
+        return {"error": f"gemini_http_{resp.status_code}", "candidates": []}
+
+    data = resp.json()
+    try:
+        text_out = data["candidates"][0]["content"]["parts"][0]["text"]
+        parsed = _parse_json_from_text(text_out)
+        candidates = parsed.get("candidates") or []
+        return {"error": None, "candidates": candidates[:3]}
+    except Exception as exc:
+        print(f"[GEMINI PARSE ERROR] {exc}")
+        return {"error": "gemini_parse_error", "candidates": []}
+
+
+async def enrich_with_tmdb(
+    client: httpx.AsyncClient, candidate: Dict[str, Any]
+) -> Dict[str, Any]:
+    out = dict(candidate)
+    out.setdefault("title", "Неизвестно")
+    out.setdefault("original_title", "")
+    out.setdefault("year", "")
+    out.setdefault("media_type", "movie")
+    out.setdefault("confidence", "medium")
+    out.setdefault("reason", "")
+    out.setdefault("tmdb_id", "")
+    out.setdefault("rating", None)
+    out.setdefault("overview", "")
+    out.setdefault("poster_url", "")
+
+    if not TMDB_API_KEY:
+        return out
+
+    search_queries = [out["original_title"], out["title"]]
+    search_queries = [q.strip() for q in search_queries if q and q.strip()]
+    if not search_queries:
+        return out
+
+    media_type = "tv" if out.get("media_type") == "tv" else "movie"
+    year_str = str(out.get("year") or "").strip()
+
+    for query in search_queries:
+        params: Dict[str, Any] = {
+            "api_key": TMDB_API_KEY,
+            "query": query,
+            "language": TMDB_LANG,
+            "include_adult": "false",
+        }
+        if year_str.isdigit() and len(year_str) == 4:
+            params["year" if media_type == "movie" else "first_air_date_year"] = year_str
+
+        try:
+            resp = await client.get(
+                f"https://api.themoviedb.org/3/search/{media_type}",
+                params=params,
+                timeout=12.0,
+            )
+            if resp.status_code != 200:
+                continue
+            results = resp.json().get("results") or []
+            if not results:
+                continue
+
+            item = results[0]
+            out["tmdb_id"] = str(item.get("id") or "")
+            out["title"] = item.get("title") or item.get("name") or out["title"]
+            out["original_title"] = (
+                item.get("original_title") or item.get("original_name") or out["original_title"]
+            )
+            date_val = item.get("release_date") or item.get("first_air_date") or ""
+            if date_val:
+                out["year"] = date_val[:4]
+            vote = item.get("vote_average")
+            if isinstance(vote, (int, float)) and vote > 0:
+                out["rating"] = round(vote, 1)
+            out["overview"] = (item.get("overview") or "")[:350]
+            poster_path = item.get("poster_path")
+            if poster_path:
+                out["poster_url"] = f"https://image.tmdb.org/t/p/w500{poster_path}"
+            break
+        except Exception as exc:
+            print(f"[TMDB ERROR] {exc}")
+            continue
+
+    return out
+
+
+async def run_frame_identification(
+    client: httpx.AsyncClient,
+    images: List[Tuple[bytes, str]],
+    hint_text: str = "",
+) -> Dict[str, Any]:
+    res = await identify_with_gemini(client, images, hint_text)
+    if res["error"]:
+        return res
+
+    enriched = []
+    for cand in res["candidates"]:
+        enriched.append(await enrich_with_tmdb(client, cand))
+    return {"error": None, "candidates": enriched}
+
+
+# --- Telegram Bot (long-polling, не требует webhook) ---
+async def tg_send_message(
+    client: httpx.AsyncClient,
+    chat_id: int,
+    text: str,
+    reply_markup: Optional[Dict[str, Any]] = None,
+) -> None:
+    if not BOT_TOKEN:
+        return
+    payload: Dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    await client.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+        json=payload,
+        timeout=15.0,
+    )
+
+
+async def tg_send_photo(
+    client: httpx.AsyncClient,
+    chat_id: int,
+    photo_url: str,
+    caption: str,
+    reply_markup: Optional[Dict[str, Any]] = None,
+) -> bool:
+    if not BOT_TOKEN or not photo_url:
+        return False
+    payload: Dict[str, Any] = {
+        "chat_id": chat_id,
+        "photo": photo_url,
+        "caption": caption[:1024],
+        "parse_mode": "HTML",
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    resp = await client.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
+        json=payload,
+        timeout=20.0,
+    )
+    return resp.status_code == 200
+
+
+async def tg_answer_callback(
+    client: httpx.AsyncClient, callback_id: str, text: str, show_alert: bool = False
+) -> None:
     if not BOT_TOKEN:
         return
     await client.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-        json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
+        f"https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery",
+        json={
+            "callback_query_id": callback_id,
+            "text": text[:200],
+            "show_alert": show_alert,
+        },
+        timeout=10.0,
+    )
+
+
+async def tg_download_file(client: httpx.AsyncClient, file_id: str) -> Optional[Tuple[bytes, str]]:
+    resp = await client.get(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/getFile",
+        params={"file_id": file_id},
         timeout=15.0,
     )
+    if resp.status_code != 200:
+        return None
+    file_path = (resp.json().get("result") or {}).get("file_path")
+    if not file_path:
+        return None
+
+    dl = await client.get(
+        f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}",
+        timeout=30.0,
+    )
+    if dl.status_code != 200:
+        return None
+
+    ext = os.path.splitext(file_path)[1].lower()
+    mime = "image/jpeg"
+    if ext == ".png":
+        mime = "image/png"
+    elif ext == ".webp":
+        mime = "image/webp"
+    return dl.content, mime
+
+
+def _format_candidate_caption(item: Dict[str, Any], index: int = 1) -> str:
+    kind = "Сериал" if item.get("media_type") == "tv" else "Фильм"
+    year = f" ({item['year']})" if item.get("year") else ""
+    rating = f"⭐ {item['rating']}/10" if item.get("rating") else ""
+    conf_map = {"high": "высокая", "medium": "средняя", "low": "низкая"}
+    conf = conf_map.get(item.get("confidence", "medium"), "средняя")
+
+    lines = [f"<b>{index}. {item.get('title', 'Без названия')}{year}</b>"]
+    meta_parts = [kind]
+    if rating:
+        meta_parts.append(rating)
+    meta_parts.append(f"уверенность: {conf}")
+    lines.append(" · ".join(meta_parts))
+
+    if item.get("original_title") and item["original_title"] != item.get("title"):
+        lines.append(f"<i>{item['original_title']}</i>")
+    if item.get("reason"):
+        lines.append(f"\n🔎 {item['reason']}")
+    if item.get("overview"):
+        lines.append(f"\n{item['overview']}")
+    return "\n".join(lines)
+
+
+async def send_identification_results(
+    client: httpx.AsyncClient, chat_id: int, result: Dict[str, Any]
+) -> None:
+    err = result.get("error")
+    if err == "missing_gemini_key":
+        await tg_send_message(
+            client,
+            chat_id,
+            "Поиск по кадрам ещё не активирован: добавь переменную <code>GEMINI_API_KEY</code> "
+            "в настройках Railway (бесплатный ключ можно получить в Google AI Studio).",
+        )
+        return
+    if err:
+        await tg_send_message(
+            client,
+            chat_id,
+            "Не удалось распознать кадр из-за временной ошибки сервиса. Попробуй ещё раз чуть позже.",
+        )
+        return
+
+    candidates = result.get("candidates") or []
+    if not candidates:
+        await tg_send_message(
+            client,
+            chat_id,
+            "Не смог уверенно определить фильм по этому кадру. "
+            "Попробуй другой кадр (крупнее лицо актёра или момент с субтитрами) либо допиши подсказку.",
+        )
+        return
+
+    # Лучший вариант отправляем с постером (если есть TMDB), остальные — компактно ниже
+    best = candidates[0]
+    best_save_id = save_pending_item(
+        best.get("title", ""), best.get("media_type", "movie"), best.get("tmdb_id", "")
+    )
+    keyboard = [[{"text": "➕ В закладки", "callback_data": f"save:{best_save_id}"}]]
+    if best.get("tmdb_id"):
+        media_slug = "tv" if best.get("media_type") == "tv" else "movie"
+        keyboard[0].append(
+            {
+                "text": "🎬 TMDB",
+                "url": f"https://www.themoviedb.org/{media_slug}/{best['tmdb_id']}",
+            }
+        )
+    reply_markup = {"inline_keyboard": keyboard}
+
+    caption = _format_candidate_caption(best, index=1)
+    sent_photo = False
+    if best.get("poster_url"):
+        sent_photo = await tg_send_photo(
+            client, chat_id, best["poster_url"], caption, reply_markup=reply_markup
+        )
+    if not sent_photo:
+        await tg_send_message(client, chat_id, caption, reply_markup=reply_markup)
+
+    # Дополнительные варианты (если есть)
+    if len(candidates) > 1:
+        extra_lines = ["<b>Другие возможные варианты:</b>"]
+        extra_buttons = []
+        for idx, cand in enumerate(candidates[1:], start=2):
+            year = f" ({cand['year']})" if cand.get("year") else ""
+            rating = f" · ⭐ {cand['rating']}" if cand.get("rating") else ""
+            extra_lines.append(f"{idx}. <b>{cand.get('title', 'Без названия')}{year}</b>{rating}")
+            if cand.get("reason"):
+                extra_lines.append(f"   <i>{cand['reason']}</i>")
+            sid = save_pending_item(
+                cand.get("title", ""), cand.get("media_type", "movie"), cand.get("tmdb_id", "")
+            )
+            btn_title = (cand.get("title") or "Фильм")[:28]
+            extra_buttons.append(
+                [{"text": f"➕ {idx}. {btn_title}", "callback_data": f"save:{sid}"}]
+            )
+
+        await tg_send_message(
+            client,
+            chat_id,
+            "\n".join(extra_lines),
+            reply_markup={"inline_keyboard": extra_buttons},
+        )
+
+
+async def handle_callback_query(client: httpx.AsyncClient, cb: dict) -> None:
+    cb_id = cb.get("id")
+    data = cb.get("data") or ""
+    sender = cb.get("from") or {}
+    tg_id = int(sender.get("id", 0))
+    if not cb_id or not tg_id:
+        return
+
+    upsert_user(tg_id, sender.get("username") or "", sender.get("first_name") or "Друг")
+
+    if data.startswith("save:"):
+        save_id = data.split(":", 1)[1].strip()
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT title, media_type, tmdb_id FROM pending_saves WHERE save_id = ?",
+                (save_id,),
+            ).fetchone()
+        if not row:
+            await tg_answer_callback(client, cb_id, "Кнопка устарела. Найди фильм заново.", show_alert=True)
+            return
+
+        added = add_watchlist_item(tg_id, row["title"], row["media_type"], row["tmdb_id"])
+        if added:
+            await tg_answer_callback(client, cb_id, f"Добавлено: {row['title']} ✅")
+        else:
+            await tg_answer_callback(client, cb_id, f"«{row['title']}» уже в закладках!")
+        return
+
+    await tg_answer_callback(client, cb_id, "Ок")
 
 
 async def handle_telegram_message(client: httpx.AsyncClient, message: dict) -> None:
@@ -110,12 +695,65 @@ async def handle_telegram_message(client: httpx.AsyncClient, message: dict) -> N
     sender = message.get("from") or {}
     tg_id = int(sender.get("id", chat_id))
     username = sender.get("username") or ""
-    first_name = sender.get("first_name") or "Друже"
+    first_name = sender.get("first_name") or "Друг"
     text = (message.get("text") or "").strip()
+    caption = (message.get("caption") or "").strip()
 
     upsert_user(tg_id, username, first_name)
 
-    # /start tv_123456 або просто 6-значний код
+    # 1. Фото или скриншот -> поиск фильма по кадру
+    photos = message.get("photo")
+    doc = message.get("document") or {}
+    is_image_doc = doc.get("mime_type", "").startswith("image/")
+    if photos or is_image_doc:
+        file_id = photos[-1]["file_id"] if photos else doc.get("file_id")
+        if file_id:
+            await tg_send_message(client, chat_id, "🔍 Анализирую кадр...")
+            img_data = await tg_download_file(client, file_id)
+            if not img_data:
+                await tg_send_message(client, chat_id, "Не удалось скачать изображение из Telegram.")
+                return
+            result = await run_frame_identification(client, [img_data], hint_text=caption)
+            await send_identification_results(client, chat_id, result)
+            return
+
+    # 2. Короткое видео, присланное прямо в бот -> вытаскиваем кадры через ffmpeg
+    video = message.get("video") or message.get("video_note")
+    if video and video.get("file_id"):
+        if not shutil.which("ffmpeg"):
+            await tg_send_message(
+                client,
+                chat_id,
+                "Для разбора присланных видеофайлов на сервере нужен <code>ffmpeg</code>. "
+                "Пока можешь прислать <b>скриншот</b> кадра или <b>ссылку</b> на TikTok / Reels / YouTube!",
+            )
+            return
+        file_size = video.get("file_size") or 0
+        if file_size > 19 * 1024 * 1024:
+            await tg_send_message(
+                client,
+                chat_id,
+                "Видео больше 19 МБ — пришли скриншот нужного кадра или ссылку на ролик.",
+            )
+            return
+        await tg_send_message(client, chat_id, "🎞 Вытаскиваю кадры из видео и ищу фильм...")
+        vid_data = await tg_download_file(client, video["file_id"])
+        if not vid_data:
+            await tg_send_message(client, chat_id, "Не удалось загрузить видео.")
+            return
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vpath = os.path.join(tmpdir, "input.mp4")
+            with open(vpath, "wb") as f:
+                f.write(vid_data[0])
+            frames = await asyncio.to_thread(_extract_frames_with_ffmpeg, vpath, tmpdir, 3)
+        if not frames:
+            await tg_send_message(client, chat_id, "Не удалось извлечь кадры из этого видео.")
+            return
+        result = await run_frame_identification(client, frames, hint_text=caption)
+        await send_identification_results(client, chat_id, result)
+        return
+
+    # 3. /start tv_123456 или 6-значный код для привязки TV/планшета
     pair_code = None
     if text.startswith("/start tv_"):
         pair_code = text.replace("/start tv_", "", 1).strip()
@@ -132,8 +770,8 @@ async def handle_telegram_message(client: httpx.AsyncClient, message: dict) -> N
                 await tg_send_message(
                     client,
                     chat_id,
-                    "Код <b>" + pair_code + "</b> не знайдено або він протермінований.\n"
-                    "Натисни «Оновити код» у додатку на TV/телефоні й спробуй ще раз.",
+                    f"Код <b>{pair_code}</b> не найден или устарел.\n"
+                    "Нажми «Обновить код» в приложении и попробуй ещё раз.",
                 )
                 return
 
@@ -146,10 +784,12 @@ async def handle_telegram_message(client: httpx.AsyncClient, message: dict) -> N
         await tg_send_message(
             client,
             chat_id,
-            f"Готово, <b>{first_name}</b>! Пристрій успішно підключено до твого акаунта «Мій Кінохаб».\n\n"
-            "Команди бота:\n"
-            "• <b>/list</b> — показати список «Дивитися пізніше»\n"
-            "• <b>/add Назва фільму</b> — додати фільм у список",
+            f"Готово, <b>{first_name}</b>! Устройство подключено к «{APP_BRAND}».\n\n"
+            "Что умею:\n"
+            "• Пришли <b>скриншот</b> или <b>ссылку</b> на TikTok / Reels / YouTube — найду фильм\n"
+            "• <b>/find описание или цитата</b> — поиск по сюжету\n"
+            "• <b>/list</b> — твой список «Смотреть позже»\n"
+            "• <b>/add Название</b> — быстро сохранить фильм",
         )
         return
 
@@ -157,10 +797,13 @@ async def handle_telegram_message(client: httpx.AsyncClient, message: dict) -> N
         await tg_send_message(
             client,
             chat_id,
-            f"Привіт, <b>{first_name}</b>! Це бот-компанйон для додатка <b>«Мій Кінохаб»</b>.\n\n"
-            "• Відскануй QR-код у додатку (або надішли 6-значний код сюди), щоб увійти на TV чи планшеті.\n"
-            "• <b>/list</b> — твій список «Дивитися пізніше»\n"
-            "• <b>/add Назва фільму</b> — швидко зберегти фільм",
+            f"Привет, <b>{first_name}</b>! Это бот-компаньон для <b>«{APP_BRAND}»</b>.\n\n"
+            "🔍 <b>Поиск по кадрам:</b> просто отправь скриншот из фильма или ссылку на "
+            "TikTok, Instagram Reels или YouTube Shorts.\n"
+            "📝 <b>/find описание</b> — найти фильм по сюжету или цитате\n"
+            "📌 <b>/list</b> — список «Смотреть позже»\n"
+            "➕ <b>/add Название</b> — добавить фильм вручную\n"
+            "📺 <b>6-значный код</b> — привязать приложение на TV или планшете",
         )
         return
 
@@ -174,33 +817,90 @@ async def handle_telegram_message(client: httpx.AsyncClient, message: dict) -> N
             await tg_send_message(
                 client,
                 chat_id,
-                "Список «Дивитися пізніше» поки порожній.\nДодай перший фільм: <code>/add Дюна</code>",
+                "Список «Смотреть позже» пока пуст.\n"
+                "Отправь кадр из фильма или добавь вручную: <code>/add Дюна</code>",
             )
             return
         lines = [f"{i + 1}. {r['title']}" for i, r in enumerate(rows)]
         await tg_send_message(
-            client, chat_id, "<b>Твій список «Дивитися пізніше»:</b>\n" + "\n".join(lines)
+            client, chat_id, "<b>Твой список «Смотреть позже»:</b>\n" + "\n".join(lines)
         )
         return
 
     if text.startswith("/add "):
         movie_title = text[5:].strip()
         if not movie_title:
-            await tg_send_message(client, chat_id, "Вкажи назву, наприклад: <code>/add Інтерстеллар</code>")
+            await tg_send_message(client, chat_id, "Укажи название: <code>/add Интерстеллар</code>")
             return
-        with get_db() as conn:
-            conn.execute(
-                "INSERT INTO watchlist (telegram_id, title, created_at) VALUES (?, ?, ?)",
-                (tg_id, movie_title, int(time.time())),
+        added = add_watchlist_item(tg_id, movie_title)
+        if added:
+            await tg_send_message(client, chat_id, f"Сохранено в закладки: <b>{movie_title}</b>")
+        else:
+            await tg_send_message(client, chat_id, f"<b>{movie_title}</b> уже есть в твоих закладках.")
+        return
+
+    if text.startswith("/find "):
+        query = text[6:].strip()
+        if not query:
+            await tg_send_message(
+                client,
+                chat_id,
+                "Напиши описание сцены или цитату, например:\n<code>/find парень просыпается на корабле и чинит оранжерейный отсек</code>",
             )
-            conn.commit()
-        await tg_send_message(client, chat_id, f"Збережено у «Дивитися пізніше»: <b>{movie_title}</b>")
+            return
+        await tg_send_message(client, chat_id, "🔍 Ищу фильм по описанию...")
+        result = await run_frame_identification(client, [], hint_text=query)
+        await send_identification_results(client, chat_id, result)
+        return
+
+    # 4. Ссылка на TikTok / Instagram / YouTube -> yt-dlp + кадры + Gemini
+    url_match = VIDEO_URL_RE.search(text)
+    if url_match:
+        video_url = url_match.group(1)
+        await tg_send_message(client, chat_id, "🎬 Загружаю кадры и описание ролика...")
+        meta = await asyncio.to_thread(_yt_dlp_extract, video_url)
+
+        images: List[Tuple[bytes, str]] = list(meta.get("frames") or [])
+        thumb_url = meta.get("thumbnail_url") or ""
+        if thumb_url and len(images) < 4:
+            try:
+                th_resp = await client.get(thumb_url, timeout=12.0)
+                if th_resp.status_code == 200 and th_resp.content:
+                    ctype = th_resp.headers.get("content-type", "image/jpeg").split(";")[0]
+                    if ctype.startswith("image/"):
+                        images.append((th_resp.content, ctype))
+            except Exception as exc:
+                print(f"[THUMB ERROR] {exc}")
+
+        hint_parts = []
+        if meta.get("title"):
+            hint_parts.append(f"Заголовок: {meta['title']}")
+        if meta.get("description"):
+            hint_parts.append(f"Описание: {meta['description']}")
+        # Если пользователь добавил комментарий рядом со ссылкой
+        extra_note = VIDEO_URL_RE.sub("", text).strip()
+        if extra_note:
+            hint_parts.append(f"Комментарий пользователя: {extra_note}")
+        hint_text = "\n".join(hint_parts)
+
+        if not images and not hint_text:
+            await tg_send_message(
+                client,
+                chat_id,
+                "Не удалось получить кадры или описание с этой ссылки "
+                "(возможно, пост закрытый или площадка заблокировала запрос). "
+                "Сделай обычный <b>скриншот</b> кадра и пришли его сюда — сработает надёжнее!",
+            )
+            return
+
+        result = await run_frame_identification(client, images, hint_text=hint_text)
+        await send_identification_results(client, chat_id, result)
         return
 
 
 async def telegram_polling_loop() -> None:
     if not BOT_TOKEN:
-        print("[WARN] BOT_TOKEN не задано — Telegram-бот не запущено.")
+        print("[WARN] BOT_TOKEN не задан — Telegram-бот не запущено.")
         return
 
     offset = 0
@@ -209,16 +909,21 @@ async def telegram_polling_loop() -> None:
             try:
                 resp = await client.get(
                     f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates",
-                    params={"offset": offset, "timeout": 25},
+                    params={
+                        "offset": offset,
+                        "timeout": 25,
+                        "allowed_updates": json.dumps(["message", "callback_query"]),
+                    },
                     timeout=35.0,
                 )
                 if resp.status_code == 200:
                     data = resp.json()
                     for update in data.get("result", []):
                         offset = update["update_id"] + 1
-                        msg = update.get("message")
-                        if msg:
-                            await handle_telegram_message(client, msg)
+                        if update.get("callback_query"):
+                            await handle_callback_query(client, update["callback_query"])
+                        elif update.get("message"):
+                            await handle_telegram_message(client, update["message"])
                 else:
                     await asyncio.sleep(3)
             except asyncio.CancelledError:
@@ -241,9 +946,8 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="MyKinoHub Sync API", lifespan=lifespan)
+app = FastAPI(title="KinoBatya Sync & Frame Search API", lifespan=lifespan)
 
-# Дозволяємо запити з WebView / Lampa / GitHub Pages
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -263,9 +967,21 @@ class WatchlistAddRequest(BaseModel):
     tmdb_id: str = ""
 
 
+class IdentifyUrlRequest(BaseModel):
+    url: str = ""
+    hint: str = ""
+
+
 @app.get("/")
 def health():
-    return {"status": "ok", "service": "my-kinohub-api", "bot_configured": bool(BOT_TOKEN)}
+    return {
+        "status": "ok",
+        "service": "my-kinohub-api",
+        "bot_configured": bool(BOT_TOKEN),
+        "frame_search_configured": bool(GEMINI_API_KEY),
+        "tmdb_configured": bool(TMDB_API_KEY),
+        "ffmpeg_available": bool(shutil.which("ffmpeg")),
+    }
 
 
 @app.post("/api/pair/create")
@@ -276,7 +992,6 @@ def create_pair_code(payload: PairCreateRequest):
         code = f"{secrets.randbelow(1000000):06d}"
 
     with get_db() as conn:
-        # Чистимо старі протерміновані коди
         conn.execute("DELETE FROM pair_codes WHERE created_at < ?", (now - PAIR_TTL_SECONDS,))
         conn.execute(
             "INSERT OR REPLACE INTO pair_codes (code, telegram_id, created_at) VALUES (?, NULL, ?)",
@@ -347,10 +1062,65 @@ def add_to_watchlist(
     title = payload.title.strip()
     if not title:
         raise HTTPException(status_code=400, detail="Title required")
-    with get_db() as conn:
-        conn.execute(
-            "INSERT INTO watchlist (telegram_id, title, media_type, tmdb_id, created_at) VALUES (?, ?, ?, ?, ?)",
-            (user["telegram_id"], title, payload.media_type, payload.tmdb_id, int(time.time())),
-        )
-        conn.commit()
-    return {"status": "ok", "title": title}
+    added = add_watchlist_item(user["telegram_id"], title, payload.media_type, payload.tmdb_id)
+    return {"status": "ok" if added else "exists", "title": title}
+
+
+@app.post("/api/identify/image")
+async def identify_image_endpoint(
+    file: UploadFile = File(...),
+    hint: str = Form(default=""),
+):
+    """Загрузка кадра/скриншота с сайта или приложения."""
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Empty file")
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Image too large (max 10 MB)")
+    mime_type = file.content_type or "image/jpeg"
+    async with httpx.AsyncClient() as client:
+        result = await run_frame_identification(client, [(content, mime_type)], hint_text=hint)
+    if result["error"] == "missing_gemini_key":
+        raise HTTPException(status_code=503, detail="GEMINI_API_KEY is not configured")
+    return result
+
+
+@app.post("/api/identify/url")
+async def identify_url_endpoint(payload: IdentifyUrlRequest):
+    """Поиск фильма по ссылке на TikTok / Instagram Reels / YouTube Shorts или описанию."""
+    url = payload.url.strip()
+    hint = payload.hint.strip()
+    if not url and not hint:
+        raise HTTPException(status_code=400, detail="Provide url or hint")
+
+    images: List[Tuple[bytes, str]] = []
+    combined_hint = hint
+
+    async with httpx.AsyncClient() as client:
+        if url:
+            meta = await asyncio.to_thread(_yt_dlp_extract, url)
+            images.extend(meta.get("frames") or [])
+            thumb_url = meta.get("thumbnail_url") or ""
+            if thumb_url and len(images) < 4:
+                try:
+                    th_resp = await client.get(thumb_url, timeout=12.0)
+                    if th_resp.status_code == 200 and th_resp.content:
+                        ctype = th_resp.headers.get("content-type", "image/jpeg").split(";")[0]
+                        if ctype.startswith("image/"):
+                            images.append((th_resp.content, ctype))
+                except Exception:
+                    pass
+            parts = []
+            if meta.get("title"):
+                parts.append(f"Заголовок: {meta['title']}")
+            if meta.get("description"):
+                parts.append(f"Описание: {meta['description']}")
+            if hint:
+                parts.append(hint)
+            combined_hint = "\n".join(parts)
+
+        result = await run_frame_identification(client, images, hint_text=combined_hint)
+
+    if result["error"] == "missing_gemini_key":
+        raise HTTPException(status_code=503, detail="GEMINI_API_KEY is not configured")
+    return result
