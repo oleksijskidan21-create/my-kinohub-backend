@@ -722,6 +722,58 @@ async def _fallback_extract_preview(client: httpx.AsyncClient, url: str) -> Dict
     return out
 
 
+
+async def _fetch_tiktok_via_tikwm(client: httpx.AsyncClient, url: str) -> Dict[str, Any]:
+    """Получает прямое видео MP4, обложку и описание TikTok (включая vt/vm ссылки) через tikwm API."""
+    out: Dict[str, Any] = {
+        "title": "",
+        "description": "",
+        "thumbnail_url": "",
+        "video_bytes": None,
+        "frames": [],
+        "audio_bytes": None,
+    }
+    if "tiktok.com" not in url.lower():
+        return out
+    try:
+        resp = await client.get(
+            "https://www.tikwm.com/api/",
+            params={"url": url, "hd": "0"},
+            headers=BROWSER_HEADERS,
+            timeout=15.0,
+        )
+        if resp.status_code != 200:
+            print(f"[TIKWM ERROR] {resp.status_code}")
+            return out
+        payload = resp.json() or {}
+        if payload.get("code") != 0:
+            print(f"[TIKWM CODE] {payload.get('code')}: {payload.get('msg')}")
+            return out
+        data = payload.get("data") or {}
+        out["title"] = (data.get("title") or "")[:300]
+        out["thumbnail_url"] = data.get("cover") or data.get("origin_cover") or ""
+        play_url = data.get("play") or data.get("wmplay") or ""
+        if play_url:
+            vresp = await client.get(
+                play_url,
+                headers=BROWSER_HEADERS,
+                follow_redirects=True,
+                timeout=30.0,
+            )
+            if vresp.status_code == 200 and vresp.content and len(vresp.content) <= 19 * 1024 * 1024:
+                out["video_bytes"] = vresp.content
+                if shutil.which("ffmpeg"):
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        vpath = os.path.join(tmpdir, "tiktok.mp4")
+                        with open(vpath, "wb") as f:
+                            f.write(vresp.content)
+                        out["frames"] = await asyncio.to_thread(_extract_frames_with_ffmpeg, vpath, tmpdir, 6)
+                        if GROQ_API_KEY:
+                            out["audio_bytes"] = await asyncio.to_thread(_extract_audio_with_ffmpeg, vpath, tmpdir)
+    except Exception as exc:
+        print(f"[TIKWM EXCEPTION] {exc}")
+    return out
+
 # --- Распознавание через Gemini Vision / File API + обогащение TMDB ---
 def _parse_json_from_text(raw: str) -> Dict[str, Any]:
     cleaned = raw.strip()
@@ -991,7 +1043,18 @@ async def run_frame_identification(
     enriched = []
     for cand in res["candidates"]:
         enriched.append(await enrich_with_tmdb(client, cand))
-    return {"error": None, "candidates": enriched, "sources_used": sources_used}
+    return {
+        "error": None,
+        "candidates": enriched,
+        "sources_used": sources_used,
+        "debug": {
+            "frames": len(images),
+            "has_video": bool(video_bytes),
+            "has_audio": bool(audio_bytes),
+            "lens_hits": len(lens_matches),
+            "transcript_len": len(transcript),
+        },
+    }
 
 
 # --- Telegram Bot (long-polling) ---
@@ -1151,11 +1214,20 @@ async def send_identification_results(
     candidates = result.get("candidates") or []
     sources_used = result.get("sources_used") or []
     if not candidates:
+        dbg = result.get("debug") or {}
+        info_line = (
+            f"Получено: кадров={dbg.get('frames', 0)}, "
+            f"видео={'да' if dbg.get('has_video') else 'нет'}, "
+            f"звук={'да' if dbg.get('has_audio') else 'нет'}, "
+            f"Lens={dbg.get('lens_hits', 0)}"
+        )
         await tg_send_message(
             client,
             chat_id,
-            "Не смог уверенно определить фильм по этому кадру. "
-            "Попробуй другой кадр, само видео или допиши подсказку.",
+            "Не смог уверенно определить фильм по этому ролику/кадру.\n"
+            f"<i>({info_line})</i>\n"
+            "Если кадров и видео «нет» — площадка заблокировала скачивание. "
+            "Пришли сам <b>видеофайл</b> или <b>скриншот</b> кадра!",
         )
         return
 
@@ -1429,7 +1501,14 @@ async def handle_telegram_message(client: httpx.AsyncClient, message: dict) -> N
         video_url = url_match.group(1)
         await tg_send_message(client, chat_id, "🎬 Загружаю ролик, звук и описание...")
         meta = await asyncio.to_thread(_yt_dlp_extract, video_url)
-        if not (meta.get("frames") or meta.get("thumbnail_url") or meta.get("description")):
+        if "tiktok.com" in video_url.lower() and not (meta.get("video_bytes") or meta.get("frames")):
+            tw = await _fetch_tiktok_via_tikwm(client, video_url)
+            for k in ("title", "description", "thumbnail_url", "video_bytes", "audio_bytes"):
+                if not meta.get(k) and tw.get(k):
+                    meta[k] = tw[k]
+            if not meta.get("frames") and tw.get("frames"):
+                meta["frames"] = tw["frames"]
+        if not (meta.get("video_bytes") or meta.get("frames") or meta.get("thumbnail_url")):
             fb = await _fallback_extract_preview(client, video_url)
             for k in ("title", "description", "thumbnail_url"):
                 if not meta.get(k) and fb.get(k):
@@ -1752,7 +1831,14 @@ async def identify_url_endpoint(payload: IdentifyUrlRequest):
     async with httpx.AsyncClient() as client:
         if url:
             meta = await asyncio.to_thread(_yt_dlp_extract, url)
-            if not (meta.get("frames") or meta.get("thumbnail_url") or meta.get("description")):
+            if "tiktok.com" in url.lower() and not (meta.get("video_bytes") or meta.get("frames")):
+                tw = await _fetch_tiktok_via_tikwm(client, url)
+                for k in ("title", "description", "thumbnail_url", "video_bytes", "audio_bytes"):
+                    if not meta.get(k) and tw.get(k):
+                        meta[k] = tw[k]
+                if not meta.get("frames") and tw.get("frames"):
+                    meta["frames"] = tw["frames"]
+            if not (meta.get("video_bytes") or meta.get("frames") or meta.get("thumbnail_url")):
                 fb = await _fallback_extract_preview(client, url)
                 for k in ("title", "description", "thumbnail_url"):
                     if not meta.get(k) and fb.get(k):
