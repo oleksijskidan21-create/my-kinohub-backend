@@ -21,7 +21,7 @@ from pydantic import BaseModel
 # --- Настройки из переменных окружения (Railway / локально) ---
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
 TMDB_LANG = os.getenv("TMDB_LANG", "ru-RU").strip()
 DB_PATH = os.getenv("DB_PATH", "kinohub.db")
@@ -191,10 +191,13 @@ def _extract_frames_with_ffmpeg(video_path: str, out_dir: str, max_frames: int =
             duration = 0.0
 
     if duration > 3.0:
-        timestamps = [
-            round(duration * frac, 2)
-            for frac in ([0.2, 0.5, 0.8] if max_frames >= 3 else [0.5])
-        ]
+        if max_frames >= 6:
+            fracs = [0.10, 0.26, 0.42, 0.58, 0.74, 0.90]
+        elif max_frames >= 3:
+            fracs = [0.2, 0.5, 0.8]
+        else:
+            fracs = [0.5]
+        timestamps = [round(duration * frac, 2) for frac in fracs]
     else:
         timestamps = [0.5]
 
@@ -239,6 +242,7 @@ def _yt_dlp_extract(url: str) -> Dict[str, Any]:
         "title": "",
         "description": "",
         "thumbnail_url": "",
+        "comments": [],
         "frames": [],
     }
     has_ffmpeg = bool(shutil.which("ffmpeg"))
@@ -250,6 +254,10 @@ def _yt_dlp_extract(url: str) -> Dict[str, Any]:
             "no_warnings": True,
             "noplaylist": True,
             "skip_download": not has_ffmpeg,
+            "getcomments": True,
+            "extractor_args": {
+                "youtube": {"max_comments": ["30", "30", "0", "0"]},
+            },
             "format": "worst[ext=mp4]/worst/best[filesize<15M]",
             "outtmpl": out_tmpl,
             "socket_timeout": 15,
@@ -263,11 +271,21 @@ def _yt_dlp_extract(url: str) -> Dict[str, Any]:
                 result["title"] = (info.get("title") or "")[:300]
                 result["description"] = (info.get("description") or "")[:700]
                 result["thumbnail_url"] = info.get("thumbnail") or ""
+                raw_comments = info.get("comments") or []
+                picked: List[str] = []
+                for c in raw_comments:
+                    ctext = (c.get("text") or "").strip().replace("\n", " ")
+                    if len(ctext) < 3:
+                        continue
+                    picked.append(ctext[:220])
+                    if len(picked) >= 25:
+                        break
+                result["comments"] = picked
 
                 if has_ffmpeg:
                     video_path = ydl.prepare_filename(info)
                     if os.path.exists(video_path):
-                        result["frames"] = _extract_frames_with_ffmpeg(video_path, tmpdir, max_frames=3)
+                        result["frames"] = _extract_frames_with_ffmpeg(video_path, tmpdir, max_frames=6)
         except Exception as exc:
             # Если скачивание видео не удалось, пробуем хотя бы метаданные/обложку
             if has_ffmpeg:
@@ -409,10 +427,18 @@ async def identify_with_gemini(
         return {"error": "missing_gemini_key", "candidates": []}
 
     prompt = (
-        "Ты эксперт по кино и сериалам. Определи фильм, сериал или мультфильм по "
-        "прикреплённым кадрам/скриншотам и/или текстовой подсказке.\n"
-        "Обрати внимание на лица актёров, сцены, костюмы, локации, субтитры, "
-        "текст поверх видео (часто в TikTok/Reels/Shorts пишут название или цитату) и описание ролика.\n"
+        "Ты эксперт по кино и сериалам. Определи фильм, сериал или мультфильм, "
+        "анализируя ВСЕ прикреплённые кадры/скриншоты вместе как один ролик, а также текст и комментарии.\n"
+        "Правила точности:\n"
+        "1. Сначала проверь, есть ли название фильма или сериала прямо в комментариях, субтитрах, "
+        "описании или тексте поверх кадра — это самый надёжный источник (учитывай опечатки и сленг).\n"
+        "2. Сопоставь ВСЕ кадры одновременно: лица актёров, форму/костюмы, локации, реквизит и текст на экране. "
+        "Не делай поспешный вывод по одному тёмному кадру.\n"
+        "3. Не подставляй суперпопулярные фильмы (вроде «Оппенгеймера» или «Интерстеллара»), если актёры и детали "
+        "сцен реально не совпадают.\n"
+        "4. Если на кадре видна дата выхода или упоминание будущего фильма — сохрани точное название и год.\n"
+        "5. Оцени confidence честно: high — уверен по прямому совпадению (комментарии/текст/узнаваемый актёр+сцена), "
+        "medium — похоже, но есть сомнения, low — предположение.\n"
         "Верни СТРОГО валидный JSON без лишнего текста в формате:\n"
         "{\n"
         '  "candidates": [\n'
@@ -433,7 +459,7 @@ async def identify_with_gemini(
         prompt += f"\n\nТекстовая подсказка / описание / цитата:\n{hint_text.strip()[:1200]}"
 
     parts: List[Dict[str, Any]] = [{"text": prompt}]
-    for img_bytes, mime_type in images[:4]:
+    for img_bytes, mime_type in images[:6]:
         parts.append(
             {
                 "inline_data": {
@@ -746,11 +772,22 @@ async def send_identification_results(
                 [{"text": f"➕ {idx}. {btn_title}", "callback_data": f"save:{sid}"}]
             )
 
+        if best.get("confidence") != "high":
+            extra_lines.append(
+                "\n<i>💡 Не уверен на 100%. Если это не тот фильм — пришли 2–3 скриншота альбомом "
+                "(вместе со скрином комментариев), так точность намного выше!</i>"
+            )
         await tg_send_message(
             client,
             chat_id,
             "\n".join(extra_lines),
             reply_markup={"inline_keyboard": extra_buttons},
+        )
+    elif best.get("confidence") != "high":
+        await tg_send_message(
+            client,
+            chat_id,
+            "<i>💡 Не уверен на 100%. Пришли 2–3 скриншота альбомом (лучше вместе со скрином комментариев) — определю точнее!</i>",
         )
 
 
@@ -844,7 +881,7 @@ async def handle_telegram_message(client: httpx.AsyncClient, message: dict) -> N
             vpath = os.path.join(tmpdir, "input.mp4")
             with open(vpath, "wb") as f:
                 f.write(vid_data[0])
-            frames = await asyncio.to_thread(_extract_frames_with_ffmpeg, vpath, tmpdir, 3)
+            frames = await asyncio.to_thread(_extract_frames_with_ffmpeg, vpath, tmpdir, 6)
         if not frames:
             await tg_send_message(client, chat_id, "Не удалось извлечь кадры из этого видео.")
             return
@@ -981,6 +1018,8 @@ async def handle_telegram_message(client: httpx.AsyncClient, message: dict) -> N
             hint_parts.append(f"Заголовок: {meta['title']}")
         if meta.get("description"):
             hint_parts.append(f"Описание: {meta['description']}")
+        if meta.get("comments"):
+            hint_parts.append("Комментарии зрителей:\n" + "\n".join(f"- {c}" for c in meta["comments"][:25]))
         # Если пользователь добавил комментарий рядом со ссылкой
         extra_note = VIDEO_URL_RE.sub("", text).strip()
         if extra_note:
@@ -1008,6 +1047,49 @@ async def telegram_polling_loop() -> None:
         return
 
     offset = 0
+    media_groups: Dict[str, List[dict]] = {}
+    media_group_tasks: Dict[str, asyncio.Task] = {}
+
+    async def process_media_group(client: httpx.AsyncClient, mg_id: str) -> None:
+        await asyncio.sleep(1.5)
+        msgs = media_groups.pop(mg_id, [])
+        media_group_tasks.pop(mg_id, None)
+        if not msgs:
+            return
+        first = msgs[0]
+        chat_id = (first.get("chat") or {}).get("id")
+        if not chat_id:
+            return
+        sender = first.get("from") or {}
+        upsert_user(
+            int(sender.get("id", chat_id)),
+            sender.get("username") or "",
+            sender.get("first_name") or "Друг",
+        )
+        captions = [(m.get("caption") or "").strip() for m in msgs if (m.get("caption") or "").strip()]
+        combined_caption = "\n".join(captions)
+
+        await tg_send_message(client, chat_id, f"🔍 Анализирую все кадры вместе ({len(msgs)} шт.)...")
+        images: List[Tuple[bytes, str]] = []
+        for m in msgs[:6]:
+            photos = m.get("photo")
+            doc = m.get("document") or {}
+            file_id = None
+            if photos:
+                file_id = photos[-1]["file_id"]
+            elif doc.get("mime_type", "").startswith("image/"):
+                file_id = doc.get("file_id")
+            if file_id:
+                img_data = await tg_download_file(client, file_id)
+                if img_data:
+                    images.append(img_data)
+
+        if not images:
+            await tg_send_message(client, chat_id, "Не удалось скачать изображения из альбома.")
+            return
+        result = await run_frame_identification(client, images, hint_text=combined_caption)
+        await send_identification_results(client, chat_id, result)
+
     async with httpx.AsyncClient() as client:
         while True:
             try:
@@ -1027,7 +1109,19 @@ async def telegram_polling_loop() -> None:
                         if update.get("callback_query"):
                             await handle_callback_query(client, update["callback_query"])
                         elif update.get("message"):
-                            await handle_telegram_message(client, update["message"])
+                            msg = update["message"]
+                            mg_id = msg.get("media_group_id")
+                            has_image = bool(msg.get("photo")) or (
+                                (msg.get("document") or {}).get("mime_type", "").startswith("image/")
+                            )
+                            if mg_id and has_image:
+                                media_groups.setdefault(mg_id, []).append(msg)
+                                if mg_id not in media_group_tasks:
+                                    media_group_tasks[mg_id] = asyncio.create_task(
+                                        process_media_group(client, mg_id)
+                                    )
+                            else:
+                                await handle_telegram_message(client, msg)
                 else:
                     await asyncio.sleep(3)
             except asyncio.CancelledError:
@@ -1224,6 +1318,8 @@ async def identify_url_endpoint(payload: IdentifyUrlRequest):
                 parts.append(f"Заголовок: {meta['title']}")
             if meta.get("description"):
                 parts.append(f"Описание: {meta['description']}")
+            if meta.get("comments"):
+                parts.append("Комментарии зрителей:\n" + "\n".join(f"- {c}" for c in meta["comments"][:25]))
             if hint:
                 parts.append(hint)
             combined_hint = "\n".join(parts)
