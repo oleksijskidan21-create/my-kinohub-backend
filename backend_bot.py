@@ -4,6 +4,7 @@ import html
 import io
 import json
 import os
+import random
 import re
 import secrets
 import shutil
@@ -193,6 +194,10 @@ def init_db() -> None:
             )
             """
         )
+        try:
+            conn.execute("ALTER TABLE watchlist ADD COLUMN watched INTEGER DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
         conn.commit()
 
 
@@ -981,6 +986,250 @@ async def enrich_with_tmdb(
     return out
 
 
+
+# --- Постоянное меню и подборки фильмов (Шаг 1) ---
+MAIN_REPLY_KEYBOARD = {
+    "keyboard": [
+        [{"text": "🎲 Подбор на вечер"}, {"text": "🔥 Новинки"}],
+        [{"text": "🎭 Жанры"}, {"text": "📌 Закладки"}],
+    ],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
+
+MOOD_GENRES: Dict[str, Tuple[str, str]] = {
+    "laugh": ("😂 Посмеяться", "35"),
+    "action": ("💥 Экшен", "28,12"),
+    "think": ("🧠 Подумать", "878,9648,18"),
+    "thrill": ("😱 Нервы", "53,27"),
+    "cozy": ("❤️ Уютный вечер", "10749,35,10751"),
+    "any": ("🎲 Случайный хит", ""),
+}
+
+GENRE_BUTTONS: List[Tuple[str, str]] = [
+    ("😂 Комедия", "35"),
+    ("💥 Боевик", "28"),
+    ("🚀 Фантастика", "878"),
+    ("🕵️ Детектив", "9648"),
+    ("🎭 Драма", "18"),
+    ("😱 Ужасы", "27"),
+    ("🔪 Триллер", "53"),
+    ("🎨 Мультфильм", "16"),
+]
+
+
+async def tmdb_discover_one(
+    client: httpx.AsyncClient, genre_ids: str = ""
+) -> Optional[Dict[str, Any]]:
+    if not TMDB_API_KEY:
+        return None
+    page = random.randint(1, 4)
+    params: Dict[str, Any] = {
+        "api_key": TMDB_API_KEY,
+        "language": TMDB_LANG,
+        "sort_by": "popularity.desc",
+        "include_adult": "false",
+        "vote_count.gte": "250",
+        "vote_average.gte": "6.5",
+        "page": str(page),
+    }
+    if genre_ids:
+        params["with_genres"] = genre_ids
+    try:
+        resp = await client.get(
+            "https://api.themoviedb.org/3/discover/movie", params=params, timeout=12.0
+        )
+        if resp.status_code != 200:
+            return None
+        results = resp.json().get("results") or []
+        if not results:
+            params["page"] = "1"
+            resp = await client.get(
+                "https://api.themoviedb.org/3/discover/movie", params=params, timeout=12.0
+            )
+            results = resp.json().get("results") or [] if resp.status_code == 200 else []
+        if not results:
+            return None
+        item = random.choice(results)
+        date_val = item.get("release_date") or ""
+        poster = item.get("poster_path")
+        return {
+            "tmdb_id": str(item.get("id") or ""),
+            "title": item.get("title") or "Без названия",
+            "original_title": item.get("original_title") or "",
+            "year": date_val[:4] if date_val else "",
+            "media_type": "movie",
+            "rating": round(item["vote_average"], 1) if item.get("vote_average") else None,
+            "overview": (item.get("overview") or "")[:360],
+            "poster_url": f"https://image.tmdb.org/t/p/w500{poster}" if poster else "",
+        }
+    except Exception as exc:
+        print(f"[TMDB DISCOVER ERROR] {exc}")
+        return None
+
+
+async def tmdb_trending_list(client: httpx.AsyncClient, limit: int = 5) -> List[Dict[str, Any]]:
+    if not TMDB_API_KEY:
+        return []
+    try:
+        resp = await client.get(
+            "https://api.themoviedb.org/3/trending/movie/week",
+            params={"api_key": TMDB_API_KEY, "language": TMDB_LANG},
+            timeout=12.0,
+        )
+        if resp.status_code != 200:
+            return []
+        results = (resp.json().get("results") or [])[:limit]
+        items: List[Dict[str, Any]] = []
+        for it in results:
+            date_val = it.get("release_date") or ""
+            items.append(
+                {
+                    "tmdb_id": str(it.get("id") or ""),
+                    "title": it.get("title") or "Без названия",
+                    "year": date_val[:4] if date_val else "",
+                    "media_type": "movie",
+                    "rating": round(it["vote_average"], 1) if it.get("vote_average") else None,
+                }
+            )
+        return items
+    except Exception as exc:
+        print(f"[TMDB TRENDING ERROR] {exc}")
+        return []
+
+
+async def send_mood_menu(client: httpx.AsyncClient, chat_id: int) -> None:
+    rows = [
+        [
+            {"text": MOOD_GENRES["laugh"][0], "callback_data": "mood:laugh"},
+            {"text": MOOD_GENRES["action"][0], "callback_data": "mood:action"},
+        ],
+        [
+            {"text": MOOD_GENRES["think"][0], "callback_data": "mood:think"},
+            {"text": MOOD_GENRES["thrill"][0], "callback_data": "mood:thrill"},
+        ],
+        [
+            {"text": MOOD_GENRES["cozy"][0], "callback_data": "mood:cozy"},
+            {"text": MOOD_GENRES["any"][0], "callback_data": "mood:any"},
+        ],
+    ]
+    await tg_send_message(
+        client,
+        chat_id,
+        "<b>Какое настроение на вечер?</b> Выбери — подберу отличный фильм:",
+        reply_markup={"inline_keyboard": rows},
+    )
+
+
+async def send_genres_menu(client: httpx.AsyncClient, chat_id: int) -> None:
+    rows = []
+    for i in range(0, len(GENRE_BUTTONS), 2):
+        pair = GENRE_BUTTONS[i : i + 2]
+        rows.append([{"text": label, "callback_data": f"genre:{gid}"} for label, gid in pair])
+    await tg_send_message(
+        client,
+        chat_id,
+        "<b>Выбери жанр:</b>",
+        reply_markup={"inline_keyboard": rows},
+    )
+
+
+async def send_picked_movie_card(
+    client: httpx.AsyncClient, chat_id: int, movie: Optional[Dict[str, Any]], retry_cb: str
+) -> None:
+    if not movie:
+        await tg_send_message(
+            client,
+            chat_id,
+            "Не удалось получить подборку от TMDB. Проверь, что переменная <code>TMDB_API_KEY</code> задана на Railway.",
+        )
+        return
+    save_id = save_pending_item(movie["title"], movie.get("media_type", "movie"), movie.get("tmdb_id", ""))
+    year = f" ({movie['year']})" if movie.get("year") else ""
+    rating = f" · ⭐ {movie['rating']}/10" if movie.get("rating") else ""
+    lines = [f"<b>{movie['title']}{year}</b>{rating}"]
+    if movie.get("original_title") and movie["original_title"] != movie["title"]:
+        lines.append(f"<i>{movie['original_title']}</i>")
+    if movie.get("overview"):
+        lines.append(f"\n{movie['overview']}")
+    caption = "\n".join(lines)
+
+    kb = [
+        [
+            {"text": "➕ В закладки", "callback_data": f"save:{save_id}"},
+            {"text": "🔄 Ещё вариант", "callback_data": retry_cb},
+        ]
+    ]
+    if movie.get("tmdb_id"):
+        kb.append([{"text": "🎬 Открыть на TMDB", "url": f"https://www.themoviedb.org/movie/{movie['tmdb_id']}"}])
+
+    sent = False
+    if movie.get("poster_url"):
+        sent = await tg_send_photo(client, chat_id, movie["poster_url"], caption, reply_markup={"inline_keyboard": kb})
+    if not sent:
+        await tg_send_message(client, chat_id, caption, reply_markup={"inline_keyboard": kb})
+
+
+async def send_trending(client: httpx.AsyncClient, chat_id: int) -> None:
+    items = await tmdb_trending_list(client, limit=5)
+    if not items:
+        await tg_send_message(
+            client,
+            chat_id,
+            "Не удалось загрузить новинки. Проверь, что <code>TMDB_API_KEY</code> задан на Railway.",
+        )
+        return
+    lines = ["<b>🔥 Популярные новинки недели:</b>"]
+    btn_row: List[Dict[str, str]] = []
+    for idx, it in enumerate(items, start=1):
+        year = f" ({it['year']})" if it.get("year") else ""
+        rating = f" · ⭐ {it['rating']}" if it.get("rating") else ""
+        lines.append(f"{idx}. <b>{it['title']}{year}</b>{rating}")
+        sid = save_pending_item(it["title"], "movie", it.get("tmdb_id", ""))
+        btn_row.append({"text": f"➕ {idx}", "callback_data": f"save:{sid}"})
+    lines.append("\n<i>Нажми кнопку ниже, чтобы сохранить в закладки:</i>")
+    await tg_send_message(
+        client,
+        chat_id,
+        "\n".join(lines),
+        reply_markup={"inline_keyboard": [btn_row]},
+    )
+
+
+async def send_watchlist_menu(client: httpx.AsyncClient, chat_id: int, tg_id: int) -> None:
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT id, title, watched FROM watchlist WHERE telegram_id = ? ORDER BY id DESC LIMIT 12",
+            (tg_id,),
+        ).fetchall()
+    if not rows:
+        await tg_send_message(
+            client,
+            chat_id,
+            "Список «Смотреть позже» пока пуст.\n"
+            "Нажми <b>«🎲 Подбор на вечер»</b>, <b>«🔥 Новинки»</b> или добавь вручную: <code>/add Дюна</code>",
+            reply_markup=MAIN_REPLY_KEYBOARD,
+        )
+        return
+    lines = ["<b>📌 Твои закладки:</b>"]
+    kb: List[List[Dict[str, str]]] = []
+    for idx, r in enumerate(rows, start=1):
+        mark = "✅" if r["watched"] else "▫️"
+        lines.append(f"{idx}. {mark} {r['title']}")
+        toggle_label = "↩️" if r["watched"] else "✅"
+        kb.append(
+            [
+                {"text": f"{toggle_label} {idx}. {r['title'][:20]}", "callback_data": f"wl_tog:{r['id']}"},
+                {"text": f"🗑 {idx}", "callback_data": f"wl_del:{r['id']}"},
+            ]
+        )
+    await tg_send_message(
+        client,
+        chat_id,
+        "\n".join(lines),
+        reply_markup={"inline_keyboard": kb},
+    )
+
 async def run_frame_identification(
     client: httpx.AsyncClient,
     images: List[Tuple[bytes, str]],
@@ -1318,6 +1567,65 @@ async def handle_callback_query(client: httpx.AsyncClient, cb: dict) -> None:
             await tg_answer_callback(client, cb_id, f"«{row['title']}» уже в закладках!")
         return
 
+    msg = cb.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id") or tg_id
+
+    if data.startswith("mood:"):
+        mood_key = data.split(":", 1)[1].strip()
+        _, genre_ids = MOOD_GENRES.get(mood_key, MOOD_GENRES["any"])
+        await tg_answer_callback(client, cb_id, "Подбираю...")
+        movie = await tmdb_discover_one(client, genre_ids)
+        await send_picked_movie_card(client, chat_id, movie, retry_cb=f"mood:{mood_key}")
+        return
+
+    if data.startswith("genre:"):
+        genre_ids = data.split(":", 1)[1].strip()
+        await tg_answer_callback(client, cb_id, "Ищу фильм...")
+        movie = await tmdb_discover_one(client, genre_ids)
+        await send_picked_movie_card(client, chat_id, movie, retry_cb=f"genre:{genre_ids}")
+        return
+
+    if data.startswith("wl_tog:"):
+        try:
+            item_id = int(data.split(":", 1)[1])
+        except ValueError:
+            await tg_answer_callback(client, cb_id, "Ошибка ID")
+            return
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT watched, title FROM watchlist WHERE id = ? AND telegram_id = ?",
+                (item_id, tg_id),
+            ).fetchone()
+            if not row:
+                await tg_answer_callback(client, cb_id, "Запись не найдена", show_alert=True)
+                return
+            new_val = 0 if row["watched"] else 1
+            conn.execute(
+                "UPDATE watchlist SET watched = ? WHERE id = ? AND telegram_id = ?",
+                (new_val, item_id, tg_id),
+            )
+            conn.commit()
+        status_txt = "Отмечено: просмотрено ✅" if new_val else "Возвращено в список ▫️"
+        await tg_answer_callback(client, cb_id, status_txt)
+        await send_watchlist_menu(client, chat_id, tg_id)
+        return
+
+    if data.startswith("wl_del:"):
+        try:
+            item_id = int(data.split(":", 1)[1])
+        except ValueError:
+            await tg_answer_callback(client, cb_id, "Ошибка ID")
+            return
+        with get_db() as conn:
+            conn.execute(
+                "DELETE FROM watchlist WHERE id = ? AND telegram_id = ?",
+                (item_id, tg_id),
+            )
+            conn.commit()
+        await tg_answer_callback(client, cb_id, "Удалено из закладок 🗑")
+        await send_watchlist_menu(client, chat_id, tg_id)
+        return
+
     await tg_answer_callback(client, cb_id, "Ок")
 
 
@@ -1434,39 +1742,36 @@ async def handle_telegram_message(client: httpx.AsyncClient, message: dict) -> N
         )
         return
 
-    if text == "/start":
+    if text in ("/start", "/menu"):
         await tg_send_message(
             client,
             chat_id,
             f"Привет, <b>{first_name}</b>! Это бот-компаньон для <b>«{APP_BRAND}»</b>.\n\n"
-            "🔍 <b>Поиск по кадрам и видео:</b> пришли короткое видео (до 19 МБ), "
-            "скриншот (или альбом из 2–5 кадров) либо ссылку на YouTube / TikTok / Reels.\n"
-            "🎌 <b>Аниме:</b> добавь к фото слово <code>аниме</code> — поиск через <b>trace.moe</b>.\n"
-            "📝 <b>/find описание</b> — найти фильм по сюжету или цитате\n"
-            "📌 <b>/list</b> — список «Смотреть позже»\n"
-            "➕ <b>/add Название</b> — добавить фильм вручную\n"
-            "📺 <b>6-значный код</b> — привязать приложение на TV или планшете",
+            "Выбирай кнопку внизу или просто кидай кадр / видео / ссылку:\n"
+            "• <b>🎲 Подбор на вечер</b> — фильм по настроению\n"
+            "• <b>🔥 Новинки</b> — главные фильмы недели\n"
+            "• <b>🎭 Жанры</b> — поиск по жанру\n"
+            "• <b>📌 Закладки</b> — список, отметка «просмотрено» и удаление\n"
+            "• <b>/find описание</b> — поиск по сюжету или цитате\n"
+            "• <b>6-значный код</b> — привязка TV / планшета",
+            reply_markup=MAIN_REPLY_KEYBOARD,
         )
         return
 
-    if text == "/list":
-        with get_db() as conn:
-            rows = conn.execute(
-                "SELECT title FROM watchlist WHERE telegram_id = ? ORDER BY id DESC LIMIT 30",
-                (tg_id,),
-            ).fetchall()
-        if not rows:
-            await tg_send_message(
-                client,
-                chat_id,
-                "Список «Смотреть позже» пока пуст.\n"
-                "Отправь кадр из фильма или добавь вручную: <code>/add Дюна</code>",
-            )
-            return
-        lines = [f"{i + 1}. {r['title']}" for i, r in enumerate(rows)]
-        await tg_send_message(
-            client, chat_id, "<b>Твой список «Смотреть позже»:</b>\n" + "\n".join(lines)
-        )
+    if text in ("/list", "📌 Закладки"):
+        await send_watchlist_menu(client, chat_id, tg_id)
+        return
+
+    if text in ("/mood", "🎲 Подбор на вечер"):
+        await send_mood_menu(client, chat_id)
+        return
+
+    if text in ("/trending", "🔥 Новинки"):
+        await send_trending(client, chat_id)
+        return
+
+    if text in ("/genres", "🎭 Жанры"):
+        await send_genres_menu(client, chat_id)
         return
 
     if text.startswith("/add "):
@@ -1780,7 +2085,7 @@ def get_watchlist(authorization: Optional[str] = Header(default=None)):
     user = require_user(authorization)
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT id, title, media_type, tmdb_id, created_at FROM watchlist WHERE telegram_id = ? ORDER BY id DESC",
+            "SELECT id, title, media_type, tmdb_id, COALESCE(watched, 0) AS watched, created_at FROM watchlist WHERE telegram_id = ? ORDER BY id DESC",
             (user["telegram_id"],),
         ).fetchall()
     return {"items": [dict(r) for r in rows]}
