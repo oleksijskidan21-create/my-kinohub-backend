@@ -30,6 +30,8 @@ TMDB_LANG = os.getenv("TMDB_LANG", "ru-RU").strip()
 SERPAPI_API_KEY = os.getenv("SERPAPI_API_KEY", "").strip()  # Google Lens обратный поиск
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()  # Whisper расшифровка речи
 GROQ_WHISPER_MODEL = os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo").strip()
+YTDLP_COOKIES_B64 = os.getenv("YTDLP_COOKIES_B64", "").strip()
+YTDLP_COOKIES_TXT = os.getenv("YTDLP_COOKIES_TXT", "").strip()
 
 _railway_domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
 PUBLIC_BASE_URL = (
@@ -566,6 +568,30 @@ async def _gemini_delete_file(client: httpx.AsyncClient, file_name: str) -> None
 
 
 # --- Утилиты извлечения из ссылок (TikTok / Instagram / YouTube) ---
+def _get_ytdlp_cookiefile() -> Optional[str]:
+    """Пишет Netscape cookies.txt из env (YTDLP_COOKIES_B64 или YTDLP_COOKIES_TXT) во временный файл."""
+    raw = ""
+    if YTDLP_COOKIES_B64:
+        try:
+            raw = base64.b64decode(YTDLP_COOKIES_B64).decode("utf-8", errors="ignore").strip()
+        except Exception:
+            print("[COOKIES ERROR] Invalid base64 in YTDLP_COOKIES_B64")
+            return None
+    elif YTDLP_COOKIES_TXT:
+        raw = YTDLP_COOKIES_TXT.replace("\\n", "\n").strip()
+
+    if not raw:
+        return None
+    cookie_path = "/tmp/ytdlp_cookies.txt"
+    try:
+        with open(cookie_path, "w", encoding="utf-8") as f:
+            f.write(raw + "\n")
+        os.chmod(cookie_path, 0o600)
+        return cookie_path
+    except Exception:
+        return None
+
+
 def _yt_dlp_extract(url: str) -> Dict[str, Any]:
     """Синхронная обёртка для yt-dlp (запускается через asyncio.to_thread)."""
     import yt_dlp
@@ -583,6 +609,7 @@ def _yt_dlp_extract(url: str) -> Dict[str, Any]:
 
     with tempfile.TemporaryDirectory() as tmpdir:
         out_tmpl = os.path.join(tmpdir, "clip.%(ext)s")
+        cookiefile = _get_ytdlp_cookiefile()
         ydl_opts: Dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
@@ -597,6 +624,8 @@ def _yt_dlp_extract(url: str) -> Dict[str, Any]:
             "socket_timeout": 15,
             "max_filesize": 18 * 1024 * 1024,
         }
+        if cookiefile:
+            ydl_opts["cookiefile"] = cookiefile
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=has_ffmpeg)
@@ -2007,6 +2036,7 @@ def health():
         "google_lens_configured": bool(SERPAPI_API_KEY and PUBLIC_BASE_URL),
         "whisper_configured": bool(GROQ_API_KEY),
         "ffmpeg_available": bool(shutil.which("ffmpeg")),
+        "cookies_configured": bool(YTDLP_COOKIES_B64 or YTDLP_COOKIES_TXT),
     }
 
 
