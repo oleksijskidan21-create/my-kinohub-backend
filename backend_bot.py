@@ -27,6 +27,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
 TMDB_LANG = os.getenv("TMDB_LANG", "ru-RU").strip()
+TMDB_REGION = os.getenv("TMDB_REGION", "UA").strip().upper()
 SERPAPI_API_KEY = os.getenv("SERPAPI_API_KEY", "").strip()  # Google Lens обратный поиск
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()  # Whisper расшифровка речи
 GROQ_WHISPER_MODEL = os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo").strip()
@@ -1202,7 +1203,12 @@ async def send_picked_movie_card(
         kb.append(
             [
                 {"text": "🎯 Похожие", "callback_data": f"sim:movie:{movie['tmdb_id']}"},
-                {"text": "🎬 TMDB", "url": f"https://www.themoviedb.org/movie/{movie['tmdb_id']}"},
+                {"text": "📺 Де подивитися", "callback_data": f"watch:movie:{movie['tmdb_id']}"},
+            ]
+        )
+        kb.append(
+            [
+                {"text": "🎬 Открыть на TMDB", "url": f"https://www.themoviedb.org/movie/{movie['tmdb_id']}"},
             ]
         )
 
@@ -1429,6 +1435,72 @@ async def send_similar_movies(
         reply_markup={"inline_keyboard": [btn_row]},
     )
 
+
+async def send_watch_providers(
+    client: httpx.AsyncClient, chat_id: int, tmdb_id: str, media_type: str = "movie"
+) -> None:
+    if not TMDB_API_KEY or not tmdb_id:
+        await tg_send_message(client, chat_id, "Не удалось загрузить данные о платформах (TMDB).")
+        return
+    mtype = "tv" if media_type == "tv" else "movie"
+    try:
+        resp = await client.get(
+            f"https://api.themoviedb.org/3/{mtype}/{tmdb_id}/watch/providers",
+            params={"api_key": TMDB_API_KEY},
+            timeout=12.0,
+        )
+        if resp.status_code != 200:
+            await tg_send_message(client, chat_id, "Не удалось получить список сервисов от TMDB.")
+            return
+        all_results = (resp.json() or {}).get("results") or {}
+        region_data = all_results.get(TMDB_REGION) or {}
+        if not region_data:
+            fallback_url = f"https://www.themoviedb.org/{mtype}/{tmdb_id}/watch"
+            await tg_send_message(
+                client,
+                chat_id,
+                f"Для регіону <b>{TMDB_REGION}</b> офіційних майданчиків у базі TMDB поки не знайдено.",
+                reply_markup={"inline_keyboard": [[{"text": "🔎 Перевірити на TMDB", "url": fallback_url}]]},
+            )
+            return
+
+        def _names(key: str) -> List[str]:
+            arr = region_data.get(key) or []
+            seen = []
+            for p in arr:
+                n = (p.get("provider_name") or "").strip()
+                if n and n not in seen:
+                    seen.append(n)
+            return seen
+
+        lines = [f"<b>📺 Де подивитися ({TMDB_REGION}):</b>"]
+        flat = _names("flatrate")
+        free = _names("free") + [x for x in _names("ads") if x not in _names("free")]
+        rent = _names("rent")
+        buy = _names("buy")
+
+        if free:
+            lines.append("• <b>Безкоштовно:</b> " + ", ".join(free))
+        if flat:
+            lines.append("• <b>За підпискою:</b> " + ", ".join(flat))
+        if rent:
+            lines.append("• <b>Прокат:</b> " + ", ".join(rent))
+        if buy:
+            lines.append("• <b>Покупка:</b> " + ", ".join(buy))
+
+        if len(lines) == 1:
+            lines.append("Прямі сервіси не вказані, але можна перевірити сторінку нижче.")
+
+        watch_link = region_data.get("link") or f"https://www.themoviedb.org/{mtype}/{tmdb_id}/watch"
+        await tg_send_message(
+            client,
+            chat_id,
+            "\n".join(lines),
+            reply_markup={"inline_keyboard": [[{"text": "🎬 Відкрити сторінку перегляду", "url": watch_link}]]},
+        )
+    except Exception as exc:
+        print(f"[TMDB WATCH ERROR] {exc}")
+        await tg_send_message(client, chat_id, "Помилка під час перевірки сервісів перегляду.")
 
 def _download_media_sync(url: str, audio_only: bool = False) -> Tuple[Optional[bytes], str, str]:
     """Скачивает короткое видео (до 48 МБ) или вытаскивает MP3 через yt-dlp + ffmpeg."""
@@ -1713,9 +1785,13 @@ async def send_identification_results(
         keyboard.append(
             [
                 {
-                    "text": "🎬 Открыть на TMDB",
+                    "text": "📺 Де подивитися",
+                    "callback_data": f"watch:{media_slug}:{best['tmdb_id']}",
+                },
+                {
+                    "text": "🎬 TMDB",
                     "url": f"https://www.themoviedb.org/{media_slug}/{best['tmdb_id']}",
-                }
+                },
             ]
         )
     reply_markup = {"inline_keyboard": keyboard}
@@ -1857,6 +1933,14 @@ async def handle_callback_query(client: httpx.AsyncClient, cb: dict) -> None:
             _, mtype, tid = parts
             await tg_answer_callback(client, cb_id, "Ищу похожие...")
             await send_similar_movies(client, chat_id, tid, mtype)
+            return
+
+    if data.startswith("watch:"):
+        parts = data.split(":")
+        if len(parts) == 3:
+            _, mtype, tid = parts
+            await tg_answer_callback(client, cb_id, "Перевіряю сервіси...")
+            await send_watch_providers(client, chat_id, tid, mtype)
             return
 
     if data.startswith("dlv:") or data.startswith("dla:"):
