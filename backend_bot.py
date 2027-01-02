@@ -200,6 +200,15 @@ def init_db() -> None:
             conn.execute("ALTER TABLE watchlist ADD COLUMN watched INTEGER DEFAULT 0")
         except sqlite3.OperationalError:
             pass
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_urls (
+                url_id TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """
+        )
         conn.commit()
 
 
@@ -1190,7 +1199,12 @@ async def send_picked_movie_card(
         ]
     ]
     if movie.get("tmdb_id"):
-        kb.append([{"text": "🎬 Открыть на TMDB", "url": f"https://www.themoviedb.org/movie/{movie['tmdb_id']}"}])
+        kb.append(
+            [
+                {"text": "🎯 Похожие", "callback_data": f"sim:movie:{movie['tmdb_id']}"},
+                {"text": "🎬 TMDB", "url": f"https://www.themoviedb.org/movie/{movie['tmdb_id']}"},
+            ]
+        )
 
     sent = False
     if movie.get("poster_url"):
@@ -1334,6 +1348,180 @@ async def run_frame_identification(
         },
     }
 
+
+def save_pending_url(url: str) -> str:
+    now = int(time.time())
+    url_id = secrets.token_hex(6)
+    with get_db() as conn:
+        conn.execute("DELETE FROM pending_urls WHERE created_at < ?", (now - 172800,))
+        conn.execute(
+            "INSERT INTO pending_urls (url_id, url, created_at) VALUES (?, ?, ?)",
+            (url_id, url[:1000], now),
+        )
+        conn.commit()
+    return url_id
+
+
+def get_pending_url(url_id: str) -> Optional[str]:
+    with get_db() as conn:
+        row = conn.execute("SELECT url FROM pending_urls WHERE url_id = ?", (url_id,)).fetchone()
+        return row["url"] if row else None
+
+
+async def tmdb_recommendations(
+    client: httpx.AsyncClient, tmdb_id: str, media_type: str = "movie", limit: int = 5
+) -> List[Dict[str, Any]]:
+    if not TMDB_API_KEY or not tmdb_id:
+        return []
+    mtype = "tv" if media_type == "tv" else "movie"
+    try:
+        resp = await client.get(
+            f"https://api.themoviedb.org/3/{mtype}/{tmdb_id}/recommendations",
+            params={"api_key": TMDB_API_KEY, "language": TMDB_LANG},
+            timeout=12.0,
+        )
+        results = (resp.json().get("results") or []) if resp.status_code == 200 else []
+        if not results:
+            resp = await client.get(
+                f"https://api.themoviedb.org/3/{mtype}/{tmdb_id}/similar",
+                params={"api_key": TMDB_API_KEY, "language": TMDB_LANG},
+                timeout=12.0,
+            )
+            results = (resp.json().get("results") or []) if resp.status_code == 200 else []
+        items: List[Dict[str, Any]] = []
+        for it in results[:limit]:
+            date_val = it.get("release_date") or it.get("first_air_date") or ""
+            items.append(
+                {
+                    "tmdb_id": str(it.get("id") or ""),
+                    "title": it.get("title") or it.get("name") or "Без названия",
+                    "year": date_val[:4] if date_val else "",
+                    "media_type": mtype,
+                    "rating": round(it["vote_average"], 1) if it.get("vote_average") else None,
+                }
+            )
+        return items
+    except Exception as exc:
+        print(f"[TMDB REC ERROR] {exc}")
+        return []
+
+
+async def send_similar_movies(
+    client: httpx.AsyncClient, chat_id: int, tmdb_id: str, media_type: str = "movie"
+) -> None:
+    items = await tmdb_recommendations(client, tmdb_id, media_type, limit=5)
+    if not items:
+        await tg_send_message(client, chat_id, "Не нашёл похожих фильмов для этой карточки.")
+        return
+    lines = ["<b>🎯 Похожие фильмы / сериалы:</b>"]
+    btn_row: List[Dict[str, str]] = []
+    for idx, it in enumerate(items, start=1):
+        year = f" ({it['year']})" if it.get("year") else ""
+        rating = f" · ⭐ {it['rating']}" if it.get("rating") else ""
+        lines.append(f"{idx}. <b>{it['title']}{year}</b>{rating}")
+        sid = save_pending_item(it["title"], it["media_type"], it.get("tmdb_id", ""))
+        btn_row.append({"text": f"➕ {idx}", "callback_data": f"save:{sid}"})
+    lines.append("\n<i>Нажми кнопку ниже, чтобы добавить в закладки:</i>")
+    await tg_send_message(
+        client,
+        chat_id,
+        "\n".join(lines),
+        reply_markup={"inline_keyboard": [btn_row]},
+    )
+
+
+def _download_media_sync(url: str, audio_only: bool = False) -> Tuple[Optional[bytes], str, str]:
+    """Скачивает короткое видео (до 48 МБ) или вытаскивает MP3 через yt-dlp + ffmpeg."""
+    import yt_dlp
+
+    cookiefile = _get_ytdlp_cookiefile()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_tmpl = os.path.join(tmpdir, "dl.%(ext)s")
+        ydl_opts: Dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "outtmpl": out_tmpl,
+            "socket_timeout": 20,
+            "max_filesize": 48 * 1024 * 1024,
+            "format": "bestaudio/best" if audio_only else "best[ext=mp4][filesize<48M]/worst[ext=mp4]/best[filesize<48M]",
+        }
+        if cookiefile:
+            ydl_opts["cookiefile"] = cookiefile
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                if not info:
+                    return None, "", "empty"
+                title = (info.get("title") or "media")[:60]
+                src_path = ydl.prepare_filename(info)
+                if not os.path.exists(src_path):
+                    files = [os.path.join(tmpdir, f) for f in os.listdir(tmpdir)]
+                    src_path = files[0] if files else ""
+                if not src_path or not os.path.exists(src_path):
+                    return None, title, "missing"
+
+                if audio_only:
+                    ffmpeg_bin = shutil.which("ffmpeg")
+                    if not ffmpeg_bin:
+                        return None, title, "no_ffmpeg"
+                    mp3_path = os.path.join(tmpdir, "audio.mp3")
+                    proc = subprocess.run(
+                        [
+                            ffmpeg_bin,
+                            "-y",
+                            "-i",
+                            src_path,
+                            "-vn",
+                            "-acodec",
+                            "libmp3lame",
+                            "-b:a",
+                            "128k",
+                            mp3_path,
+                        ],
+                        capture_output=True,
+                        timeout=45,
+                    )
+                    if proc.returncode != 0 or not os.path.exists(mp3_path):
+                        return None, title, "ffmpeg_fail"
+                    size = os.path.getsize(mp3_path)
+                    if size > 48 * 1024 * 1024:
+                        return None, title, "too_big"
+                    with open(mp3_path, "rb") as f:
+                        return f.read(), title, "ok"
+
+                size = os.path.getsize(src_path)
+                if size > 48 * 1024 * 1024:
+                    return None, title, "too_big"
+                with open(src_path, "rb") as f:
+                    return f.read(), title, "ok"
+        except Exception as exc:
+            print(f"[MEDIA DL ERROR] {exc}")
+            return None, "", "blocked"
+
+
+async def tg_send_video_bytes(
+    client: httpx.AsyncClient, chat_id: int, data: bytes, filename: str, caption: str = ""
+) -> bool:
+    resp = await client.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo",
+        data={"chat_id": str(chat_id), "caption": caption[:1000]},
+        files={"video": (filename, data, "video/mp4")},
+        timeout=90.0,
+    )
+    return resp.status_code == 200
+
+
+async def tg_send_audio_bytes(
+    client: httpx.AsyncClient, chat_id: int, data: bytes, filename: str, title: str = ""
+) -> bool:
+    resp = await client.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/sendAudio",
+        data={"chat_id": str(chat_id), "title": title[:60]},
+        files={"audio": (filename, data, "audio/mpeg")},
+        timeout=90.0,
+    )
+    return resp.status_code == 200
 
 # --- Telegram Bot (long-polling) ---
 async def tg_send_message(
@@ -1518,9 +1706,17 @@ async def send_identification_results(
         media_slug = "tv" if best.get("media_type") == "tv" else "movie"
         keyboard[0].append(
             {
-                "text": "🎬 TMDB",
-                "url": f"https://www.themoviedb.org/{media_slug}/{best['tmdb_id']}",
+                "text": "🎯 Похожие",
+                "callback_data": f"sim:{media_slug}:{best['tmdb_id']}",
             }
+        )
+        keyboard.append(
+            [
+                {
+                    "text": "🎬 Открыть на TMDB",
+                    "url": f"https://www.themoviedb.org/{media_slug}/{best['tmdb_id']}",
+                }
+            ]
         )
     reply_markup = {"inline_keyboard": keyboard}
 
@@ -1655,6 +1851,51 @@ async def handle_callback_query(client: httpx.AsyncClient, cb: dict) -> None:
         await send_watchlist_menu(client, chat_id, tg_id)
         return
 
+    if data.startswith("sim:"):
+        parts = data.split(":")
+        if len(parts) == 3:
+            _, mtype, tid = parts
+            await tg_answer_callback(client, cb_id, "Ищу похожие...")
+            await send_similar_movies(client, chat_id, tid, mtype)
+            return
+
+    if data.startswith("dlv:") or data.startswith("dla:"):
+        audio_only = data.startswith("dla:")
+        url_id = data.split(":", 1)[1].strip()
+        target_url = get_pending_url(url_id)
+        if not target_url:
+            await tg_answer_callback(client, cb_id, "Ссылка устарела. Отправь её ещё раз.", show_alert=True)
+            return
+        await tg_answer_callback(client, cb_id, "Вытягиваю MP3..." if audio_only else "Скачиваю видео...")
+        await tg_send_message(
+            client,
+            chat_id,
+            "🎵 Вытягиваю звук в MP3..." if audio_only else "📥 Скачиваю короткое видео (до 48 МБ)...",
+        )
+        media_bytes, title, status = await asyncio.to_thread(_download_media_sync, target_url, audio_only)
+        # Резерв через TikWM для коротких видео TikTok
+        if not media_bytes and not audio_only and "tiktok.com" in target_url.lower():
+            tw = await _fetch_tiktok_via_tikwm(client, target_url)
+            if tw.get("video_bytes"):
+                media_bytes = tw["video_bytes"]
+                title = tw.get("title") or "tiktok"
+                status = "ok"
+        if not media_bytes:
+            err_msg = {
+                "too_big": "Файл больше 48 МБ — стандартный Telegram Bot API не пропустит его. Используй отдельного бота-загрузчика.",
+                "no_ffmpeg": "На сервере не установлен ffmpeg для конвертации в MP3.",
+            }.get(status, "Не удалось скачать файл по этой ссылке (возможно, площадка заблокировала запрос).")
+            await tg_send_message(client, chat_id, err_msg)
+            return
+
+        if audio_only:
+            ok = await tg_send_audio_bytes(client, chat_id, media_bytes, "audio.mp3", title=title or "audio")
+        else:
+            ok = await tg_send_video_bytes(client, chat_id, media_bytes, "video.mp4", caption=title[:200])
+        if not ok:
+            await tg_send_message(client, chat_id, "Не удалось отправить файл в Telegram (слишком большой или формат не подошёл).")
+        return
+
     await tg_answer_callback(client, cb_id, "Ок")
 
 
@@ -1728,6 +1969,20 @@ async def handle_telegram_message(client: httpx.AsyncClient, message: dict) -> N
             is_anime_hint=is_anime_hint,
         )
         await send_identification_results(client, chat_id, result)
+        uid = save_pending_url(video_url)
+        await tg_send_message(
+            client,
+            chat_id,
+            "<i>Нужен сам ролик или звук из него? (до 48 МБ)</i>",
+            reply_markup={
+                "inline_keyboard": [
+                    [
+                        {"text": "📥 Скачать видео", "callback_data": f"dlv:{uid}"},
+                        {"text": "🎵 Звук MP3", "callback_data": f"dla:{uid}"},
+                    ]
+                ]
+            },
+        )
         return
 
     # 3. /start tv_123456 или 6-значный код для привязки TV/планшета
